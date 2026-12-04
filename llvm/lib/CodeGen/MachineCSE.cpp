@@ -14,7 +14,11 @@
 
 #include "llvm/CodeGen/MachineCSE.h"
 #include "CodeGenOptions.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/Hashing.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopedHashTable.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -40,6 +44,7 @@
 #include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Allocator.h"
+#include "llvm/Support/BlockFrequency.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/RecyclingAllocator.h"
 #include "llvm/Support/raw_ostream.h"
@@ -63,6 +68,125 @@ STATISTIC(NumCommutes,  "Number of copies coalesced after commuting");
 
 namespace {
 
+// A class leader is an SSA value name for expression matching. Actual vregs
+// available at a particular insertion point are tracked separately.
+struct PREClass {
+  MachineInstr *First;
+  unsigned NextInBucket;
+  SmallVector<MachineInstr *, 0> OtherSites;
+};
+
+class PREValues {
+  MachineRegisterInfo &MRI;
+  DenseMap<size_t, unsigned> Buckets;
+  DenseMap<Register, Register> Leaders;
+  DenseMap<Register, Register> LocalSites;
+  DenseMap<Register, Register> AvailableDefs;
+  DenseSet<Register> Extended;
+
+  Register leader(Register R) const {
+    auto I = Leaders.find(R);
+    return I == Leaders.end() ? R : I->second;
+  }
+
+  size_t hash(const MachineInstr &MI) const {
+    Register Def = MI.getOperand(0).getReg();
+    hash_code H =
+        hash_combine(MI.getOpcode(), MI.getFlags(), MRI.getRegClassOrNull(Def),
+                     MRI.getRegBankOrNull(Def));
+    for (const MachineOperand &MO : llvm::drop_begin(MI.operands())) {
+      if (MO.isReg())
+        H = hash_combine(H, MO.getType(), leader(MO.getReg()).id(),
+                         MO.getSubReg());
+      else
+        H = hash_combine(H, hash_value(MO));
+    }
+    // Leave the DenseMapInfo<size_t> sentinel keys unused on older branches.
+    return static_cast<size_t>(H) >> 1;
+  }
+
+  bool equal(const MachineInstr &A, const MachineInstr &B) const {
+    if (A.getOpcode() != B.getOpcode() || A.getFlags() != B.getFlags() ||
+        A.getNumOperands() != B.getNumOperands())
+      return false;
+    Register AD = A.getOperand(0).getReg(), BD = B.getOperand(0).getReg();
+    if (MRI.getRegClassOrNull(AD) != MRI.getRegClassOrNull(BD) ||
+        MRI.getRegBankOrNull(AD) != MRI.getRegBankOrNull(BD) ||
+        MRI.getType(AD) != MRI.getType(BD))
+      return false;
+    for (unsigned I = 1, E = A.getNumOperands(); I != E; ++I) {
+      const MachineOperand &X = A.getOperand(I), &Y = B.getOperand(I);
+      if (X.getType() != Y.getType())
+        return false;
+      if (X.isReg()) {
+        if (leader(X.getReg()) != leader(Y.getReg()) ||
+            X.getSubReg() != Y.getSubReg())
+          return false;
+      } else if (!X.isIdenticalTo(Y)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+public:
+  SmallVector<PREClass, 0> Classes;
+
+  explicit PREValues(MachineRegisterInfo &MRI) : MRI(MRI) {}
+
+  void record(MachineInstr &MI) {
+    size_t H = hash(MI);
+    unsigned &Head = Buckets[H];
+    for (unsigned ID = Head; ID; ID = Classes[ID - 1].NextInBucket) {
+      PREClass &C = Classes[ID - 1];
+      if (!equal(MI, *C.First))
+        continue;
+      Register Def = MI.getOperand(0).getReg();
+      Leaders.try_emplace(Def, C.First->getOperand(0).getReg());
+      MachineInstr *Last = C.OtherSites.empty() ? C.First : C.OtherSites.back();
+      if (Last->getParent() == MI.getParent())
+        LocalSites.try_emplace(Def, Last->getOperand(0).getReg());
+      else
+        C.OtherSites.push_back(&MI);
+      return;
+    }
+    Classes.push_back({&MI, Head, {}});
+    Head = Classes.size();
+  }
+
+  Register available(Register R) const {
+    if (Register Local = LocalSites.lookup(R))
+      R = Local;
+    if (Register Replacement = AvailableDefs.lookup(R))
+      return Replacement;
+    return R;
+  }
+
+  void extend(Register R) { Extended.insert(R); }
+
+  void finishLiveness() {
+    for (Register R : Extended) {
+      MRI.clearKillFlags(R);
+      MRI.getVRegDef(R)->clearRegisterDeads(R);
+    }
+  }
+
+  void publish(Register Original, Register Available) {
+    if (Original != Available)
+      AvailableDefs.try_emplace(Original, Available);
+  }
+};
+
+// Preorder makes the sites of every dominator subtree a contiguous range.
+struct PREPlacement {
+  MachineBasicBlock *Block;
+  MachineInstr *Original;
+  unsigned Begin;
+  unsigned End;
+  SmallVector<unsigned, 2> Children;
+  BlockFrequency Cost;
+  bool Insert = false;
+};
 class MachineCSEImpl {
   const CodeGenOptions &Opts;
   const TargetInstrInfo *TII = nullptr;
@@ -117,7 +241,9 @@ private:
   bool PerformCSE(MachineDomTreeNode *Node);
 
   bool isPRECandidate(MachineInstr *MI, SmallSet<MCRegister, 8> &PhysRefs);
-  bool ProcessBlockPRE(MachineDominatorTree *MDT, MachineBasicBlock *MBB);
+  bool ProcessBlockPRE(MachineDominatorTree *MDT, MachineBasicBlock *MBB,
+                       PREValues &Values);
+  bool placePREClass(PREClass &C, PREValues &Values);
   bool PerformSimplePRE(MachineDominatorTree *DT);
   /// Heuristics to see if it's profitable to move common computations of MBB
   /// and MBB1 to CandidateBB.
@@ -492,6 +618,10 @@ bool MachineCSEImpl::isProfitableToCSE(Register CSReg, Register Reg,
 
   // Heuristics #3: If the common subexpression is used by PHIs, do not reuse
   // it unless the defined value is already used in the BB of the new use.
+  // PRE may query profitability before creating the common definition.
+  // Such a definition has no PHI users yet.
+  if (!CSReg)
+    return true;
   bool HasPHI = false;
   for (MachineInstr &UseMI : MRI->use_nodbg_instructions(CSReg)) {
     HasPHI |= UseMI.isPHI();
@@ -811,13 +941,255 @@ bool MachineCSEImpl::isPRECandidate(MachineInstr *MI,
   return true;
 }
 
+// Instructions with physical state or unusual operand semantics keep the
+// ordinary exact-operand PRE path. A consumer of such a result may still use
+// the original SSA vreg as an opaque input.
+static bool canNumberPRE(const MachineInstr &MI) {
+  if (MI.isMetaInstruction() || MI.isBundle() || MI.isBundled() ||
+      MI.isConvergent() || MI.getPreInstrSymbol() || MI.getPostInstrSymbol() ||
+      MI.getHeapAllocMarker() || MI.getPCSections() || MI.getMMRAMetadata() ||
+      MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy) || !MI.memoperands_empty())
+    return false;
+  const MachineOperand &Def = MI.getOperand(0);
+  if (!Def.isReg() || !Def.isDef() || !Def.getReg().isVirtual() ||
+      Def.getSubReg() || Def.isImplicit() || Def.isTied() || Def.isUndef() ||
+      Def.isInternalRead() || Def.isEarlyClobber())
+    return false;
+  for (const MachineOperand &MO : llvm::drop_begin(MI.operands())) {
+    if (MO.isReg()) {
+      if (!MO.isUse() || !MO.getReg().isVirtual() || MO.isImplicit() ||
+          MO.isUndef() || MO.isTied() || MO.isInternalRead())
+        return false;
+    } else if (!MO.isImm() && !MO.isCImm() && !MO.isFPImm()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Build just the occurrence nodes and their branching dominators. Each site
+// adds at most one branching node. No sort or pair enumeration is needed.
+static unsigned buildPRETree(ArrayRef<MachineInstr *> Sites,
+                             MachineDominatorTree &DT,
+                             SmallVectorImpl<PREPlacement> &Tree,
+                             SmallVectorImpl<unsigned> &Postorder) {
+  SmallVector<unsigned, 8> Path;
+  auto Add = [&](MachineBasicBlock *BB, MachineInstr *Original,
+                 unsigned Begin) {
+    unsigned Index = Tree.size();
+    Tree.push_back({BB, Original, Begin, Begin, {}, BlockFrequency(), false});
+    return Index;
+  };
+  auto Close = [&](unsigned Index, unsigned End) {
+    Tree[Index].End = End;
+    Postorder.push_back(Index);
+  };
+  Path.push_back(Add(Sites.front()->getParent(), Sites.front(), 0));
+  for (unsigned I = 1; I < Sites.size(); ++I) {
+    MachineBasicBlock *BB = Sites[I]->getParent();
+    MachineBasicBlock *Parent =
+        DT.findNearestCommonDominator(Tree[Path.back()].Block, BB);
+    unsigned Child = Path.pop_back_val();
+    if (Tree[Child].Block == Parent) {
+      Path.push_back(Child);
+    } else {
+      Close(Child, I);
+      while (!Path.empty() && !DT.dominates(Tree[Path.back()].Block, Parent)) {
+        unsigned Ancestor = Path.pop_back_val();
+        Tree[Ancestor].Children.push_back(Child);
+        Close(Ancestor, I);
+        Child = Ancestor;
+      }
+      if (Path.empty() || Tree[Path.back()].Block != Parent)
+        Path.push_back(Add(Parent, nullptr, Tree[Child].Begin));
+      Tree[Path.back()].Children.push_back(Child);
+    }
+    Path.push_back(Add(BB, Sites[I], I));
+  }
+  while (Path.size() > 1) {
+    unsigned Child = Path.pop_back_val();
+    Tree[Path.back()].Children.push_back(Child);
+    Close(Child, Sites.size());
+  }
+  Close(Path.back(), Sites.size());
+  return Path.back();
+}
+
+// Require a reachable pair in two distinct child subtrees of this placement.
+// Queries start from a single IR block, as in the original bounded search.
+static bool hasPREWitness(const PREPlacement &P, ArrayRef<PREPlacement> Tree,
+                          ArrayRef<MachineInstr *> Sites) {
+  assert(P.Children.size() >= 2);
+  auto FirstIR = [&](unsigned Child) {
+    return Sites[Tree[Child].Begin]->getParent()->getBasicBlock();
+  };
+  const BasicBlock *A = FirstIR(P.Children[0]), *B = FirstIR(P.Children[1]);
+  if (isPotentiallyReachable(A, B) || isPotentiallyReachable(B, A))
+    return true;
+  if (P.End - P.Begin == 2)
+    return false;
+
+  SmallPtrSet<const BasicBlock *, 16> Targets;
+  for (unsigned I = P.Begin; I != P.End; ++I)
+    Targets.insert(Sites[I]->getParent()->getBasicBlock());
+  DenseMap<const BasicBlock *, unsigned> Owner;
+  for (unsigned Child : P.Children) {
+    for (unsigned I = Tree[Child].Begin; I != Tree[Child].End; ++I) {
+      const BasicBlock *BB = Sites[I]->getParent()->getBasicBlock();
+      auto Entry = Owner.try_emplace(BB, Child);
+      if (!Entry.second && Entry.first->second != Child)
+        return true;
+    }
+  }
+  SmallVector<BasicBlock *, 16> Sources;
+  SmallVector<BasicBlock *, 32> Work;
+  for (unsigned Child : P.Children) {
+    Sources.clear();
+    for (unsigned I = Tree[Child].Begin; I != Tree[Child].End; ++I) {
+      const BasicBlock *BB = Sites[I]->getParent()->getBasicBlock();
+      if (Targets.erase(BB))
+        Sources.push_back(const_cast<BasicBlock *>(BB));
+    }
+    for (BasicBlock *Source : Sources) {
+      Work.clear();
+      Work.push_back(Source);
+      if (isManyPotentiallyReachableFromMany(Work, Targets, nullptr))
+        return true;
+    }
+    Targets.insert(Sources.begin(), Sources.end());
+  }
+  return false;
+}
+
+static bool resolvePREInputs(const MachineInstr &Template,
+                             MachineBasicBlock *BB, const PREValues &Values,
+                             MachineDominatorTree &DT, MachineRegisterInfo &MRI,
+                             SmallVectorImpl<Register> &Inputs) {
+  Inputs.clear();
+  auto Insert = BB->getFirstTerminator();
+  auto Available = [&](Register R) {
+    const MachineInstr *Def = MRI.getVRegDef(R);
+    if (!Def)
+      return false;
+    if (Def->getParent() != BB)
+      return DT.dominates(Def->getParent(), BB);
+    return Insert == BB->end() ||
+           (Def != &*Insert && DT.dominates(Def, &*Insert));
+  };
+  for (const MachineOperand &MO : llvm::drop_begin(Template.operands())) {
+    if (!MO.isReg())
+      continue;
+    Register R = Values.available(MO.getReg());
+    if (!Available(R)) {
+      R = MO.getReg();
+      if (!Available(R))
+        return false;
+    }
+    Inputs.push_back(R);
+  }
+  return true;
+}
+
+bool MachineCSEImpl::placePREClass(PREClass &C, PREValues &Values) {
+  if (C.OtherSites.empty())
+    return false;
+  SmallVector<MachineInstr *, 8> Sites;
+  auto AddSite = [&](MachineInstr *MI) {
+    Register R = MI->getOperand(0).getReg();
+    // Cheap instructions were already excluded by isPRECandidate, so the
+    // destination-dependent cheap-move test cannot affect this query.
+    if (!MRI->use_nodbg_empty(R) &&
+        isProfitableToCSE(Register(), R, MI->getParent(), MI))
+      Sites.push_back(MI);
+  };
+  AddSite(C.First);
+  for (MachineInstr *MI : C.OtherSites)
+    AddSite(MI);
+  if (Sites.size() < 2)
+    return false;
+  SmallVector<PREPlacement, 8> Tree;
+  SmallVector<unsigned, 8> Postorder;
+  unsigned Root = buildPRETree(Sites, *DT, Tree, Postorder);
+  SmallVector<Register, 4> Inputs;
+  const bool MinSize = C.First->getMF()->getFunction().hasMinSize();
+  for (unsigned Index : Postorder) {
+    PREPlacement &P = Tree[Index];
+    if (P.Original) {
+      // This original definition already dominates every site below it.
+      P.Cost = MBFI->getBlockFreq(P.Block);
+      continue;
+    }
+    BlockFrequency Keep;
+    for (unsigned Child : P.Children)
+      Keep += Tree[Child].Cost;
+    P.Cost = Keep;
+    BlockFrequency AtParent = MBFI->getBlockFreq(P.Block);
+    if ((!MinSize && AtParent > Keep) || !P.Block->isLegalToHoistInto())
+      continue;
+    if (!resolvePREInputs(*Sites[P.Begin], P.Block, Values, *DT, *MRI,
+                          Inputs) ||
+        !hasPREWitness(P, Tree, Sites))
+      continue;
+    P.Insert = true;
+    P.Cost = AtParent;
+  }
+
+  bool Changed = false;
+  SmallVector<unsigned, 8> Work{Root};
+  while (!Work.empty()) {
+    PREPlacement &P = Tree[Work.pop_back_val()];
+    if (!P.Original && !P.Insert) {
+      append_range(Work, P.Children);
+      continue;
+    }
+    MachineInstr *Available = P.Original;
+    if (!Available) {
+      MachineInstr &Template = *Sites[P.Begin];
+      if (!resolvePREInputs(Template, P.Block, Values, *DT, *MRI, Inputs)) {
+        append_range(Work, P.Children);
+        continue;
+      }
+      MachineInstr &Clone =
+          TII->duplicate(*P.Block, P.Block->getFirstTerminator(), Template);
+      Register NewReg =
+          MRI->cloneVirtualRegister(Template.getOperand(0).getReg());
+      Clone.getOperand(0).setReg(NewReg);
+      Clone.getOperand(0).setIsDead(false);
+      Clone.setDebugLoc(DebugLoc());
+      unsigned I = 0;
+      for (MachineOperand &MO : llvm::drop_begin(Clone.operands())) {
+        if (!MO.isReg())
+          continue;
+        Register R = Inputs[I++];
+        MO.setReg(R);
+        MO.setIsKill(false);
+        Values.extend(R);
+      }
+      Available = &Clone;
+      Changed = true;
+      ++NumPREs;
+    }
+    Register R = Available->getOperand(0).getReg();
+    for (unsigned I = P.Begin; I != P.End; ++I)
+      Values.publish(Sites[I]->getOperand(0).getReg(), R);
+  }
+  return Changed;
+}
+
 bool MachineCSEImpl::ProcessBlockPRE(MachineDominatorTree *DT,
-                                     MachineBasicBlock *MBB) {
+                                     MachineBasicBlock *MBB, PREValues &Values) {
   bool Changed = false;
   for (MachineInstr &MI : llvm::make_early_inc_range(*MBB)) {
     SmallSet<MCRegister, 8> PhysRefs;
     if (!isPRECandidate(&MI, PhysRefs))
       continue;
+
+    if (PhysRefs.empty() && MBB->getBasicBlock() && canNumberPRE(MI)) {
+      if (!TII->isPredicated(MI) && TII->isSafeToMove(MI, MBB, *MI.getMF()))
+        Values.record(MI);
+      continue;
+    }
 
     auto [It, Inserted] = PREMap.try_emplace(&MI, MBB);
     if (Inserted)
@@ -895,6 +1267,7 @@ bool MachineCSEImpl::PerformSimplePRE(MachineDominatorTree *DT) {
   SmallVector<MachineDomTreeNode *, 32> BBs;
 
   PREMap.clear();
+  PREValues Values(*MRI);
   bool Changed = false;
   BBs.push_back(DT->getRootNode());
   do {
@@ -902,10 +1275,14 @@ bool MachineCSEImpl::PerformSimplePRE(MachineDominatorTree *DT) {
     append_range(BBs, Node->children());
 
     MachineBasicBlock *MBB = Node->getBlock();
-    Changed |= ProcessBlockPRE(DT, MBB);
+    Changed |= ProcessBlockPRE(DT, MBB, Values);
 
   } while (!BBs.empty());
 
+  // Machine SSA and instruction order give a producer-first class order.
+  for (PREClass &C : Values.Classes)
+    Changed |= placePREClass(C, Values);
+  Values.finishLiveness();
   return Changed;
 }
 
