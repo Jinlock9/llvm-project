@@ -15,6 +15,7 @@
 #include "llvm/CodeGen/MachineCSE.h"
 #include "CodeGenOptions.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/ADT/ScopedHashTable.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -29,6 +30,7 @@
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/MachineOperand.h"
+#include "llvm/CodeGen/MachinePostDominators.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
@@ -40,6 +42,7 @@
 #include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Allocator.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/RecyclingAllocator.h"
 #include "llvm/Support/raw_ostream.h"
@@ -52,14 +55,18 @@ using namespace llvm;
 #define DEBUG_TYPE "machine-cse"
 
 STATISTIC(NumCoalesces, "Number of copies coalesced");
-STATISTIC(NumCSEs,      "Number of common subexpression eliminated");
-STATISTIC(NumPREs,      "Number of partial redundant expression"
-                        " transformed to fully redundant");
+STATISTIC(NumCSEs, "Number of common subexpression eliminated");
+STATISTIC(NumPREs, "Number of partial redundant expression"
+                   " transformed to fully redundant");
 STATISTIC(NumPhysCSEs,
           "Number of physreg referencing common subexpr eliminated");
 STATISTIC(NumCrossBBCSEs,
           "Number of cross-MBB physreg referencing CS eliminated");
-STATISTIC(NumCommutes,  "Number of copies coalesced after commuting");
+STATISTIC(NumCommutes, "Number of copies coalesced after commuting");
+
+static cl::opt<bool> ConservativePRE(
+    "conservative-machine-cse-pre", cl::Hidden, cl::init(false),
+    cl::desc("Perform machine CSE PRE hoisting more conservatively"));
 
 namespace {
 
@@ -68,13 +75,14 @@ class MachineCSEImpl {
   const TargetInstrInfo *TII = nullptr;
   const TargetRegisterInfo *TRI = nullptr;
   MachineDominatorTree *DT = nullptr;
+  MachinePostDominatorTree *PDT = nullptr;
   MachineRegisterInfo *MRI = nullptr;
   MachineBlockFrequencyInfo *MBFI = nullptr;
 
 public:
   MachineCSEImpl(const CodeGenOptions &Opts, MachineDominatorTree *DT,
-                 MachineBlockFrequencyInfo *MBFI)
-      : Opts(Opts), DT(DT), MBFI(MBFI) {}
+                 MachinePostDominatorTree *PDT, MachineBlockFrequencyInfo *MBFI)
+      : Opts(Opts), DT(DT), PDT(PDT), MBFI(MBFI) {}
   bool run(MachineFunction &MF);
 
 private:
@@ -91,6 +99,15 @@ private:
   DenseMap<MachineBasicBlock *, ScopeType *> ScopeMap;
   DenseMap<MachineInstr *, MachineBasicBlock *, MachineInstrExpressionTrait>
       PREMap;
+  struct PREGroup {
+    SmallDenseMap<MachineBasicBlock *, SmallVector<MachineInstr *, 1>, 4>
+        ByBlock;
+    bool Queued = false;
+  };
+  using PREGroupMap =
+      DenseMap<MachineInstr *, PREGroup, MachineInstrExpressionTrait>;
+  PREGroupMap PREGroups;
+  SmallVector<Register, 32> PREGroupWorklist;
   ScopedHTType VNT;
   SmallVector<MachineInstr *, 64> Exps;
   unsigned CurrVN = 0;
@@ -117,7 +134,18 @@ private:
   bool PerformCSE(MachineDomTreeNode *Node);
 
   bool isPRECandidate(MachineInstr *MI, SmallSet<MCRegister, 8> &PhysRefs);
-  bool ProcessBlockPRE(MachineDominatorTree *MDT, MachineBasicBlock *MBB);
+  void addPREOccurrence(MachineInstr *MI);
+  bool
+  collectCoveredPREBlocks(MachineBasicBlock *Candidate, const PREGroup &Group,
+                          SmallVectorImpl<MachineBasicBlock *> &Blocks) const;
+  void replacePREOccurrences(ArrayRef<MachineInstr *> Occurrences,
+                             MachineInstr &CSMI);
+  bool eliminatePRECandidate(MachineInstr &MI, MachineInstr &CSMI);
+  bool processGroupedPRE(MachineInstr &Key);
+  MachineInstr *hoistPREGroup(MachineInstr &Key, MachineBasicBlock *Candidate);
+  MachineInstr &cloneForPRE(MachineInstr &MI, MachineBasicBlock &Destination,
+                            Register NewReg);
+  bool ProcessBlockPRE(MachineBasicBlock *MBB, bool &HasUnresolvedPair);
   bool PerformSimplePRE(MachineDominatorTree *DT);
   /// Heuristics to see if it's profitable to move common computations of MBB
   /// and MBB1 to CandidateBB.
@@ -138,6 +166,7 @@ public:
     AU.setPreservesCFG();
     MachineFunctionPass::getAnalysisUsage(AU);
     AU.addRequired<MachineDominatorTreeWrapperPass>();
+    AU.addRequired<MachinePostDominatorTreeWrapperPass>();
     AU.addRequired<MachineBlockFrequencyInfoWrapperPass>();
   }
 
@@ -154,6 +183,7 @@ char &llvm::MachineCSELegacyID = MachineCSELegacy::ID;
 INITIALIZE_PASS_BEGIN(MachineCSELegacy, DEBUG_TYPE,
                       "Machine Common Subexpression Elimination", false, false)
 INITIALIZE_PASS_DEPENDENCY(MachineDominatorTreeWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(MachinePostDominatorTreeWrapperPass)
 INITIALIZE_PASS_END(MachineCSELegacy, DEBUG_TYPE,
                     "Machine Common Subexpression Elimination", false, false)
 
@@ -294,7 +324,8 @@ bool MachineCSEImpl::hasLivePhysRegDefUses(const MachineInstr *MI,
   // Next, collect all defs into PhysDefs.  If any is already in PhysRefs
   // (which currently contains only uses), set the PhysUseDef flag.
   PhysUseDef = false;
-  MachineBasicBlock::const_iterator I = MI; I = std::next(I);
+  MachineBasicBlock::const_iterator I = MI;
+  I = std::next(I);
   for (const auto &MOP : llvm::enumerate(MI->operands())) {
     const MachineOperand &MO = MOP.value();
     if (!MO.isReg() || !MO.isDef())
@@ -340,12 +371,13 @@ bool MachineCSEImpl::PhysRegDefsReach(MachineInstr *CSMI, MachineInstr *MI,
     for (const auto &PhysDef : PhysDefs) {
       if (MRI->isAllocatable(PhysDef.second) || MRI->isReserved(PhysDef.second))
         // Avoid extending live range of physical registers if they are
-        //allocatable or reserved.
+        // allocatable or reserved.
         return false;
     }
     CrossMBB = true;
   }
-  MachineBasicBlock::const_iterator I = CSMI; I = std::next(I);
+  MachineBasicBlock::const_iterator I = CSMI;
+  I = std::next(I);
   MachineBasicBlock::const_iterator E = MI;
   MachineBasicBlock::const_iterator EE = CSMBB->end();
   unsigned LookAheadLeft = LookAheadLimit;
@@ -438,7 +470,7 @@ bool MachineCSEImpl::isProfitableToCSE(Register CSReg, Register Reg,
   bool MayIncreasePressure = true;
   if (CSReg.isVirtual() && Reg.isVirtual()) {
     MayIncreasePressure = false;
-    SmallPtrSet<MachineInstr*, 8> CSUses;
+    SmallPtrSet<MachineInstr *, 8> CSUses;
     int NumOfUses = 0;
     for (MachineInstr &MI : MRI->use_nodbg_instructions(CSReg)) {
       CSUses.insert(&MI);
@@ -457,7 +489,8 @@ bool MachineCSEImpl::isProfitableToCSE(Register CSReg, Register Reg,
         }
       }
   }
-  if (!MayIncreasePressure) return true;
+  if (!MayIncreasePressure)
+    return true;
 
   // Heuristics #1: Don't CSE "cheap" computation if the def is not local or in
   // an immediate predecessor. We don't want to increase register pressure and
@@ -757,9 +790,9 @@ void MachineCSEImpl::ExitScopeIfDone(
 }
 
 bool MachineCSEImpl::PerformCSE(MachineDomTreeNode *Node) {
-  SmallVector<MachineDomTreeNode*, 32> Scopes;
-  SmallVector<MachineDomTreeNode*, 8> WorkList;
-  DenseMap<MachineDomTreeNode*, unsigned> OpenChildren;
+  SmallVector<MachineDomTreeNode *, 32> Scopes;
+  SmallVector<MachineDomTreeNode *, 8> WorkList;
+  DenseMap<MachineDomTreeNode *, unsigned> OpenChildren;
 
   CurrVN = 0;
 
@@ -791,11 +824,8 @@ bool MachineCSEImpl::PerformCSE(MachineDomTreeNode *Node) {
 // to exclude instrs created by PRE that won't be CSEed later.
 bool MachineCSEImpl::isPRECandidate(MachineInstr *MI,
                                     SmallSet<MCRegister, 8> &PhysRefs) {
-  if (!isCSECandidate(MI) ||
-      MI->isNotDuplicable() ||
-      MI->mayLoad() ||
-      TII->isAsCheapAsAMove(*MI) ||
-      MI->getNumDefs() != 1 ||
+  if (!isCSECandidate(MI) || MI->isNotDuplicable() || MI->mayLoad() ||
+      TII->isAsCheapAsAMove(*MI) || MI->getNumDefs() != 1 ||
       MI->getNumExplicitDefs() != 1)
     return false;
 
@@ -811,8 +841,194 @@ bool MachineCSEImpl::isPRECandidate(MachineInstr *MI,
   return true;
 }
 
-bool MachineCSEImpl::ProcessBlockPRE(MachineDominatorTree *DT,
-                                     MachineBasicBlock *MBB) {
+void MachineCSEImpl::addPREOccurrence(MachineInstr *MI) {
+  auto It = PREGroups.try_emplace(MI).first;
+  PREGroup &Group = It->second;
+  Group.ByBlock[MI->getParent()].push_back(MI);
+  if (Group.ByBlock.size() >= 2 && !Group.Queued) {
+    Group.Queued = true;
+    PREGroupWorklist.push_back(It->first->getOperand(0).getReg());
+  }
+}
+
+bool MachineCSEImpl::collectCoveredPREBlocks(
+    MachineBasicBlock *Candidate, const PREGroup &Group,
+    SmallVectorImpl<MachineBasicBlock *> &Blocks) const {
+  SmallPtrSet<MachineBasicBlock *, 8> SeenOccurrences;
+  constexpr unsigned MaxBlocksToExplore = 32;
+  SmallDenseMap<MachineBasicBlock *, bool, 8> Covered;
+  auto Visit = [&](auto &Self, MachineBasicBlock *MBB) -> bool {
+    if (!DT->dominates(Candidate, MBB))
+      return false;
+    if (Group.ByBlock.contains(MBB)) {
+      if (SeenOccurrences.insert(MBB).second)
+        Blocks.push_back(MBB);
+      return true;
+    }
+    if (MBB->succ_empty())
+      return false;
+    auto It = Covered.find(MBB);
+    if (It != Covered.end())
+      return It->second;
+    if (Covered.size() == MaxBlocksToExplore)
+      return false;
+    Covered.try_emplace(MBB, false);
+    for (MachineBasicBlock *Succ : MBB->successors())
+      if (!Self(Self, Succ))
+        return false;
+    Covered[MBB] = true;
+    return true;
+  };
+  return Visit(Visit, Candidate);
+}
+
+void MachineCSEImpl::replacePREOccurrences(ArrayRef<MachineInstr *> Occurrences,
+                                           MachineInstr &CSMI) {
+  SmallVector<MachineInstr *, 16> ChangedKeys, GroupMembers;
+  for (MachineInstr *MI : Occurrences) {
+    Register OldReg = MI->getOperand(0).getReg();
+    for (MachineInstr &UseMI : MRI->use_nodbg_instructions(OldReg)) {
+      auto GroupIt = PREGroups.find(&UseMI);
+      if (GroupIt != PREGroups.end()) {
+        for (auto &Entry : GroupIt->second.ByBlock)
+          append_range(GroupMembers, Entry.second);
+        PREGroups.erase(GroupIt);
+      }
+      auto It = PREMap.find(&UseMI);
+      if (It != PREMap.end() && It->first == &UseMI) {
+        ChangedKeys.push_back(&UseMI);
+        PREMap.erase(It);
+      }
+    }
+  }
+
+  Register NewReg = CSMI.getOperand(0).getReg();
+  for (MachineInstr *MI : Occurrences) {
+    assert(MI != &CSMI && DT->dominates(CSMI.getParent(), MI->getParent()));
+    LLVM_DEBUG(dbgs() << "PRE CSE: " << *MI << "*** to: " << CSMI);
+    MRI->replaceRegWith(MI->getOperand(0).getReg(), NewReg);
+    CSMI.setFlags(CSMI.getFlags() & MI->getFlags());
+    MI->eraseFromParent();
+    ++NumCSEs;
+  }
+  CSMI.clearRegisterDeads(NewReg);
+  MRI->clearKillFlags(NewReg);
+  for (MachineInstr *Key : ChangedKeys)
+    PREMap.try_emplace(Key, Key->getParent());
+  for (MachineInstr *Member : GroupMembers)
+    addPREOccurrence(Member);
+}
+
+bool MachineCSEImpl::eliminatePRECandidate(MachineInstr &MI,
+                                           MachineInstr &CSMI) {
+  if (MI.isConvergent() && MI.getParent() != CSMI.getParent())
+    return false;
+  Register OldReg = MI.getOperand(0).getReg();
+  Register NewReg = CSMI.getOperand(0).getReg();
+  assert(OldReg.isVirtual() && NewReg.isVirtual());
+  if (!isProfitableToCSE(NewReg, OldReg, CSMI.getParent(), &MI) ||
+      !MRI->constrainRegAttrs(NewReg, OldReg))
+    return false;
+  replacePREOccurrences({&MI}, CSMI);
+  return true;
+}
+
+MachineInstr &MachineCSEImpl::cloneForPRE(MachineInstr &MI,
+                                          MachineBasicBlock &Destination,
+                                          Register NewReg) {
+  MachineInstr &Clone =
+      TII->duplicate(Destination, Destination.getFirstTerminator(), MI);
+  Clone.setDebugLoc(DebugLoc());
+  Clone.getOperand(0).setReg(NewReg);
+  Clone.clearKillInfo();
+  return Clone;
+}
+
+bool MachineCSEImpl::processGroupedPRE(MachineInstr &Key) {
+  auto It = PREGroups.find(&Key);
+  if (It == PREGroups.end() || It->first != &Key || !It->second.Queued)
+    return false;
+  It->second.Queued = false;
+
+  SmallVector<MachineBasicBlock *, 8> Blocks;
+  for (const auto &Entry : It->second.ByBlock)
+    Blocks.push_back(Entry.first);
+  auto DFSOrder = [&](MachineBasicBlock *MBB) {
+    return DT->getNode(MBB)->getDFSNumIn();
+  };
+  llvm::sort(Blocks, [&](MachineBasicBlock *A, MachineBasicBlock *B) {
+    return DFSOrder(A) < DFSOrder(B);
+  });
+  SmallVector<MachineBasicBlock *, 8> Candidates;
+  for (unsigned I = 1; I < Blocks.size(); ++I)
+    Candidates.push_back(
+        DT->findNearestCommonDominator(Blocks[I - 1], Blocks[I]));
+  llvm::sort(Candidates, [&](MachineBasicBlock *A, MachineBasicBlock *B) {
+    return DFSOrder(A) > DFSOrder(B);
+  });
+  Candidates.erase(llvm::unique(Candidates), Candidates.end());
+
+  bool Changed = false;
+  MachineInstr *CurrentKey = &Key;
+  for (MachineBasicBlock *Candidate : Candidates)
+    if (MachineInstr *UpdatedKey = hoistPREGroup(*CurrentKey, Candidate)) {
+      CurrentKey = UpdatedKey;
+      Changed = true;
+    }
+  return Changed;
+}
+
+MachineInstr *MachineCSEImpl::hoistPREGroup(MachineInstr &Key,
+                                            MachineBasicBlock *Candidate) {
+  auto It = PREGroups.find(&Key);
+  PREGroup &Group = It->second;
+  if (Group.ByBlock.contains(Candidate) || !Candidate->isLegalToHoistInto())
+    return nullptr;
+
+  SmallVector<MachineBasicBlock *, 8> Blocks;
+  if (!collectCoveredPREBlocks(Candidate, Group, Blocks) || Blocks.size() < 2)
+    return nullptr;
+
+  auto InsertPt = Candidate->getFirstTerminator();
+  for (const MachineOperand &MO : Key.all_uses()) {
+    const MachineInstr *Def = MRI->getVRegDef(MO.getReg());
+    if (!Def || !DT->dominates(Def->getParent(), Candidate))
+      return nullptr;
+    if (Def->getParent() == Candidate && InsertPt != Candidate->end() &&
+        DT->dominates(&*InsertPt, Def))
+      return nullptr;
+  }
+
+  SmallVector<MachineInstr *, 8> Members;
+  for (MachineBasicBlock *MBB : Blocks)
+    append_range(Members, Group.ByBlock.find(MBB)->second);
+  Register NewReg =
+      MRI->cloneVirtualRegister(Members.front()->getOperand(0).getReg());
+  for (MachineInstr *Member : Members) {
+    Register Reg = Member->getOperand(0).getReg();
+    if (!isProfitableToCSE(NewReg, Reg, Candidate, Member) ||
+        !MRI->constrainRegAttrs(NewReg, Reg))
+      return nullptr;
+  }
+
+  MachineInstr &Clone = cloneForPRE(*Members.front(), *Candidate, NewReg);
+  for (MachineBasicBlock *MBB : Blocks)
+    Group.ByBlock.erase(MBB);
+  Group.ByBlock[Candidate].push_back(&Clone);
+  auto *UpdatedKey = &Key;
+  if (!Group.ByBlock.contains(Key.getParent())) {
+    PREGroup Remaining = std::move(Group);
+    PREGroups.erase(It);
+    PREGroups.try_emplace(&Clone, std::move(Remaining));
+    UpdatedKey = &Clone;
+  }
+  replacePREOccurrences(Members, Clone);
+  ++NumPREs;
+  return UpdatedKey;
+}
+
+bool MachineCSEImpl::ProcessBlockPRE(MachineBasicBlock *MBB,
+                                     bool &HasUnresolvedPair) {
   bool Changed = false;
   for (MachineInstr &MI : llvm::make_early_inc_range(*MBB)) {
     SmallSet<MCRegister, 8> PhysRefs;
@@ -828,60 +1044,51 @@ bool MachineCSEImpl::ProcessBlockPRE(MachineDominatorTree *DT,
         !DT->properlyDominates(MBB, MBB1) &&
         "MBB cannot properly dominate MBB1 while DFS through dominators tree!");
     auto CMBB = DT->findNearestCommonDominator(MBB, MBB1);
-    if (!CMBB->isLegalToHoistInto())
+    if (CMBB == MBB1) {
+      if (PhysRefs.empty())
+        Changed |= eliminatePRECandidate(MI, *It->first);
       continue;
-
-    if (!isProfitableToHoistInto(CMBB, MBB, MBB1))
-      continue;
-
-    // Two instrs are partial redundant if their basic blocks are reachable
-    // from one to another but one doesn't dominate another.
-    if (CMBB != MBB1) {
-      auto BB = MBB->getBasicBlock(), BB1 = MBB1->getBasicBlock();
-      if (BB != nullptr && BB1 != nullptr &&
-          (isPotentiallyReachable(BB1, BB) ||
-           isPotentiallyReachable(BB, BB1))) {
-        // The following check extends the definition of `isConvergent` to
-        // assume a convergent instruction is dependent not only on additional
-        // conditions, but also on fewer conditions. LLVM does not have a
-        // MachineInstr attribute which expresses this extended definition, so
-        // it's necessary to use `isConvergent` to prevent illegally PRE-ing the
-        // subset of `isConvergent` instructions which do fall into this
-        // extended definition.
-        if (MI.isConvergent() && CMBB != MBB)
-          continue;
-
-        // If this instruction uses physical registers then we can only do PRE
-        // if it's using the value that is live at the place we're hoisting to.
-        bool NonLocal;
-        PhysDefVector PhysDefs;
-        if (!PhysRefs.empty() &&
-            !PhysRegDefsReach(&*(CMBB->getFirstTerminator()), &MI, PhysRefs,
-                              PhysDefs, NonLocal))
-          continue;
-
-        assert(MI.getOperand(0).isDef() &&
-               "First operand of instr with one explicit def must be this def");
-        Register VReg = MI.getOperand(0).getReg();
-        Register NewReg = MRI->cloneVirtualRegister(VReg);
-        if (!isProfitableToCSE(NewReg, VReg, CMBB, &MI))
-          continue;
-        MachineInstr &NewMI =
-            TII->duplicate(*CMBB, CMBB->getFirstTerminator(), MI);
-
-        // When hoisting, make sure we don't carry the debug location of
-        // the original instruction, as that's not correct and can cause
-        // unexpected jumps when debugging optimized code.
-        auto EmptyDL = DebugLoc();
-        NewMI.setDebugLoc(EmptyDL);
-
-        NewMI.getOperand(0).setReg(NewReg);
-
-        PREMap[&MI] = CMBB;
-        ++NumPREs;
-        Changed = true;
-      }
     }
+    if (!CMBB->isLegalToHoistInto() ||
+        !isProfitableToHoistInto(CMBB, MBB, MBB1)) {
+      HasUnresolvedPair |= PhysRefs.empty() && !MI.isConvergent();
+      continue;
+    }
+
+    auto *BB = MBB->getBasicBlock();
+    auto *BB1 = MBB1->getBasicBlock();
+    if (!BB || !BB1 ||
+        !(isPotentiallyReachable(BB1, BB) || isPotentiallyReachable(BB, BB1))) {
+      HasUnresolvedPair |= PhysRefs.empty() && !MI.isConvergent();
+      continue;
+    }
+
+    if (MI.isConvergent() && CMBB != MBB)
+      continue;
+
+    bool NonLocal;
+    PhysDefVector PhysDefs;
+    if (!PhysRefs.empty() &&
+        !PhysRegDefsReach(&*(CMBB->getFirstTerminator()), &MI, PhysRefs,
+                          PhysDefs, NonLocal))
+      continue;
+
+    assert(MI.getOperand(0).isDef() &&
+           "First operand of instr with one explicit def must be this def");
+    Register VReg = MI.getOperand(0).getReg();
+    Register NewReg = MRI->cloneVirtualRegister(VReg);
+    if (!isProfitableToCSE(NewReg, VReg, CMBB, &MI))
+      continue;
+    MachineInstr &NewMI = cloneForPRE(MI, *CMBB, NewReg);
+    MachineInstr *PrevMI = It->first;
+    PREMap.erase(It);
+    PREMap.try_emplace(&NewMI, CMBB);
+    if (PhysRefs.empty()) {
+      eliminatePRECandidate(*PrevMI, NewMI);
+      eliminatePRECandidate(MI, NewMI);
+    }
+    ++NumPREs;
+    Changed = true;
   }
   return Changed;
 }
@@ -896,16 +1103,38 @@ bool MachineCSEImpl::PerformSimplePRE(MachineDominatorTree *DT) {
 
   PREMap.clear();
   bool Changed = false;
+  bool HasUnresolvedPair = false;
   BBs.push_back(DT->getRootNode());
   do {
     auto Node = BBs.pop_back_val();
     append_range(BBs, Node->children());
 
     MachineBasicBlock *MBB = Node->getBlock();
-    Changed |= ProcessBlockPRE(DT, MBB);
+    Changed |= ProcessBlockPRE(MBB, HasUnresolvedPair);
 
   } while (!BBs.empty());
 
+  PREMap.clear();
+  if (ConservativePRE || !PDT || !HasUnresolvedPair)
+    return Changed;
+
+  DT->updateDFSNumbers();
+  for (auto *Node : depth_first(DT->getRootNode()))
+    for (MachineInstr &MI : *Node->getBlock()) {
+      SmallSet<MCRegister, 8> PhysRefs;
+      if (isPRECandidate(&MI, PhysRefs) && PhysRefs.empty() &&
+          !MI.isConvergent() && !MI.isBundled() &&
+          !MI.getOperand(0).getSubReg() &&
+          llvm::none_of(MI.operands(), [](const MachineOperand &MO) {
+            return MO.isRegMask();
+          }))
+        addPREOccurrence(&MI);
+    }
+  for (size_t I = 0; I < PREGroupWorklist.size(); ++I)
+    if (auto *Key = MRI->getVRegDef(PREGroupWorklist[I]))
+      Changed |= processGroupedPRE(*Key);
+  PREGroupWorklist.clear();
+  PREGroups.clear();
   return Changed;
 }
 
@@ -917,6 +1146,17 @@ bool MachineCSEImpl::isProfitableToHoistInto(MachineBasicBlock *CandidateBB,
   assert(DT->dominates(CandidateBB, MBB) && "CandidateBB should dominate MBB");
   assert(DT->dominates(CandidateBB, MBB1) &&
          "CandidateBB should dominate MBB1");
+  if (ConservativePRE && PDT) {
+    bool Covered =
+        PDT->dominates(MBB, CandidateBB) || PDT->dominates(MBB1, CandidateBB);
+    if (!Covered)
+      Covered =
+          llvm::all_of(CandidateBB->successors(), [&](MachineBasicBlock *Succ) {
+            return PDT->dominates(MBB, Succ) || PDT->dominates(MBB1, Succ);
+          });
+    if (!Covered)
+      return false;
+  }
   return MBFI->getBlockFreq(CandidateBB) <=
          MBFI->getBlockFreq(MBB) + MBFI->getBlockFreq(MBB1);
 }
@@ -924,6 +1164,8 @@ bool MachineCSEImpl::isProfitableToHoistInto(MachineBasicBlock *CandidateBB,
 void MachineCSEImpl::releaseMemory() {
   ScopeMap.clear();
   PREMap.clear();
+  PREGroups.clear();
+  PREGroupWorklist.clear();
   Exps.clear();
 }
 
@@ -944,9 +1186,11 @@ PreservedAnalyses MachineCSEPass::run(MachineFunction &MF,
   MFPropsModifier _(*this, MF);
 
   MachineDominatorTree &MDT = MFAM.getResult<MachineDominatorTreeAnalysis>(MF);
+  MachinePostDominatorTree &MPDT =
+      MFAM.getResult<MachinePostDominatorTreeAnalysis>(MF);
   MachineBlockFrequencyInfo &MBFI =
       MFAM.getResult<MachineBlockFrequencyAnalysis>(MF);
-  MachineCSEImpl Impl(getCodeGenOptions(MF), &MDT, &MBFI);
+  MachineCSEImpl Impl(getCodeGenOptions(MF), &MDT, &MPDT, &MBFI);
   bool Changed = Impl.run(MF);
   if (!Changed)
     return PreservedAnalyses::all();
@@ -962,8 +1206,10 @@ bool MachineCSELegacy::runOnMachineFunction(MachineFunction &MF) {
 
   MachineDominatorTree &MDT =
       getAnalysis<MachineDominatorTreeWrapperPass>().getDomTree();
+  MachinePostDominatorTree &MPDT =
+      getAnalysis<MachinePostDominatorTreeWrapperPass>().getPostDomTree();
   MachineBlockFrequencyInfo &MBFI =
       getAnalysis<MachineBlockFrequencyInfoWrapperPass>().getMBFI();
-  MachineCSEImpl Impl(getCodeGenOptions(MF), &MDT, &MBFI);
+  MachineCSEImpl Impl(getCodeGenOptions(MF), &MDT, &MPDT, &MBFI);
   return Impl.run(MF);
 }
